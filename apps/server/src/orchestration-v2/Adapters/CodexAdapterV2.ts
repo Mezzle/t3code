@@ -1741,6 +1741,18 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
     threadId === null ? Effect.succeed(undefined) : mcpSessions.read(threadId);
   const { clientFactory, crypto, fileSystem, idAllocator, serverConfig } = adapterOptions;
   const continuationRequests = adapterOptions.continuationRequests;
+  // Codex refuses a writable root with a symlinked component, and the cwd is one,
+  // so a project opened through a linked folder (`~/dev` -> `/Volumes/...`) would
+  // run no commands. A path that does not resolve goes through for Codex to report.
+  const withPhysicalCwd = Effect.fn("CodexAdapterV2.withPhysicalCwd")(function* (
+    runtimePolicy: ProviderAdapter.ProviderAdapterV2RuntimePolicy,
+  ) {
+    if (runtimePolicy.cwd === null) return runtimePolicy;
+    const cwd = yield* fileSystem
+      .realPath(runtimePolicy.cwd)
+      .pipe(Effect.orElseSucceed(() => runtimePolicy.cwd));
+    return { ...runtimePolicy, cwd };
+  });
 
   return ProviderAdapter.ProviderAdapterV2.of({
     instanceId: adapterOptions.instanceId,
@@ -6406,7 +6418,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             const turnStartParams = yield* buildCodexTurnStartParams({
               nativeThreadId: threadId,
               codexInput,
-              runtimePolicy: turnInput.runtimePolicy,
+              runtimePolicy: yield* withPhysicalCwd(turnInput.runtimePolicy),
               modelSelection: turnInput.modelSelection,
               hasT3Mcp: mcpSession !== undefined,
               browserToolsAvailable: mcpSession?.browserToolsAvailable ?? true,
@@ -6686,14 +6698,19 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
           }),
           ensureThread: (threadInput) =>
             ensureInitialized.pipe(
-              Effect.andThen(mcpSessions.read(threadInput.threadId)),
-              Effect.flatMap((mcpSession) =>
+              Effect.andThen(
+                Effect.all({
+                  mcpSession: mcpSessions.read(threadInput.threadId),
+                  runtimePolicy: withPhysicalCwd(threadInput.runtimePolicy),
+                }),
+              ),
+              Effect.flatMap(({ mcpSession, runtimePolicy }) =>
                 client.request(
                   "thread/start",
                   codexThreadRuntimeParams({
                     mcpSession,
                     modelSelection: threadInput.modelSelection,
-                    runtimePolicy: threadInput.runtimePolicy,
+                    runtimePolicy,
                   }),
                 ),
               ),
@@ -6732,7 +6749,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                     : { modelSelection: threadInput.modelSelection }),
                   ...(threadInput.runtimePolicy === undefined
                     ? {}
-                    : { runtimePolicy: threadInput.runtimePolicy }),
+                    : { runtimePolicy: yield* withPhysicalCwd(threadInput.runtimePolicy) }),
                 }),
               });
               const response = yield* ensureInitialized.pipe(
@@ -7466,7 +7483,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                   ...codexThreadRuntimeParams({
                     mcpSession: yield* readMcpSession(threadInput.providerThread.appThreadId),
                     modelSelection: input.modelSelection,
-                    runtimePolicy: input.runtimePolicy,
+                    runtimePolicy: yield* withPhysicalCwd(input.runtimePolicy),
                   }),
                 });
               }
@@ -7522,7 +7539,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                         : { modelSelection: threadInput.modelSelection }),
                       ...(threadInput.runtimePolicy === undefined
                         ? {}
-                        : { runtimePolicy: threadInput.runtimePolicy }),
+                        : { runtimePolicy: yield* withPhysicalCwd(threadInput.runtimePolicy) }),
                     }),
                   }),
                 ),

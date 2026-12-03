@@ -38,6 +38,7 @@ import * as Crypto from "effect/Crypto";
 import * as Effect from "effect/Effect";
 import * as Predicate from "effect/Predicate";
 import * as FileSystem from "effect/FileSystem";
+import * as Path from "effect/Path";
 import { MCP_APP_OUTPUT_KEY, readMcpAppReference } from "@t3tools/shared/mcpApp";
 import { resolveAttachmentPathById } from "../../attachmentStore.ts";
 import * as Fiber from "effect/Fiber";
@@ -881,6 +882,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
       Effect.void,
     onRequest: (method: string, params: unknown) => Effect.Effect<void> = () => Effect.void,
     readChildMetadata?: Parameters<typeof withCodexReplayChildMetadata>[2],
+    runtimePolicy: ProviderAdapter.ProviderAdapterV2RuntimePolicy = CODEX_TEST_RUNTIME_POLICY,
   ) =>
     Effect.gen(function* () {
       const fileSystem = yield* FileSystem.FileSystem;
@@ -941,12 +943,12 @@ describe("CodexAdapterV2 post-settle continuation", () => {
         threadId,
         providerSessionId: ProviderSessionId.make(`provider-session-${transcript.scenario}`),
         modelSelection: CODEX_TEST_MODEL_SELECTION,
-        runtimePolicy: CODEX_TEST_RUNTIME_POLICY,
+        runtimePolicy,
       });
       const providerThread = yield* runtime.ensureThread({
         threadId,
         modelSelection: CODEX_TEST_MODEL_SELECTION,
-        runtimePolicy: CODEX_TEST_RUNTIME_POLICY,
+        runtimePolicy,
       });
       const events: Array<ProviderAdapter.ProviderAdapterV2Event> = [];
       const firstTerminal = yield* Deferred.make<void>();
@@ -1110,6 +1112,69 @@ describe("CodexAdapterV2 post-settle continuation", () => {
           Layer.mergeAll(IdAllocator.layer, McpProviderSessions.layer, NodeServices.layer),
         ),
       ),
+  );
+
+  // regression: Codex refuses a writable root with a symlinked component, and the cwd is one.
+  it.effect("hands Codex the physical cwd when the workspace is reached through a symlink", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const base = yield* fs.makeTempDirectoryScoped({ prefix: "t3-codex-linked-parent-" });
+      yield* fs.makeDirectory(path.join(base, "volume", "project"), { recursive: true });
+      yield* fs.symlink(path.join(base, "volume"), path.join(base, "dev"));
+      const linkedCwd = path.join(base, "dev", "project");
+      const physicalCwd = yield* fs.realPath(path.join(base, "volume", "project"));
+      const runtimePolicy = { ...CODEX_TEST_RUNTIME_POLICY, cwd: linkedCwd };
+      const nativeThreadId = "linked-parent-thread";
+      const transcript = makeCodexReplayTranscript({
+        scenario: "linked-parent-cwd",
+        entries: codexReplayPreamble({
+          nativeThreadId,
+          nativeTurnId: "linked-parent-turn",
+          prompt: "pwd",
+        }).map((entry) =>
+          entry.type === "expect_outbound" &&
+          entry.label === "turn/start" &&
+          Predicate.isObject(entry.frame) &&
+          "params" in entry.frame &&
+          Predicate.isObject(entry.frame.params)
+            ? {
+                ...entry,
+                frame: { ...entry.frame, params: { ...entry.frame.params, cwd: physicalCwd } },
+              }
+            : entry,
+        ),
+      });
+      const threadStartCwds: Array<unknown> = [];
+      const harness = yield* makeCodexReplayHarness(
+        transcript,
+        () => Effect.void,
+        (method, params) =>
+          Effect.sync(() => {
+            if (method === "thread/start" && Predicate.isObject(params)) {
+              threadStartCwds.push(params.cwd);
+            }
+          }),
+        undefined,
+        runtimePolicy,
+      );
+      yield* harness.runtime.startTurn({
+        ...makeCodexTestTurnInput({
+          threadId: harness.threadId,
+          providerThread: harness.providerThread,
+          now: yield* DateTime.now,
+          attemptId: RunAttemptId.make("linked-parent-attempt"),
+          text: "pwd",
+        }),
+        runtimePolicy,
+      });
+      assert.deepEqual(threadStartCwds, [physicalCwd]);
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(
+        Layer.mergeAll(IdAllocator.layer, McpProviderSessions.layer, NodeServices.layer),
+      ),
+    ),
   );
 
   it.effect("adds the session MCP server without replacing launch-argument servers", () =>
@@ -3011,7 +3076,10 @@ describe("CodexAdapterV2 post-settle continuation", () => {
     return Effect.scoped(
       Effect.gen(function* () {
         const fs = yield* FileSystem.FileSystem;
-        const cwd = yield* fs.makeTempDirectoryScoped({ prefix: "t3-bg-stop-workspace-" });
+        // The adapter hands Codex the physical path, and macOS temp directories are linked.
+        const cwd = yield* fs.realPath(
+          yield* fs.makeTempDirectoryScoped({ prefix: "t3-bg-stop-workspace-" }),
+        );
         const localTranscript = yield* decodeReplayTranscriptJson(
           (yield* encodeReplayTranscriptJson(transcript)).replaceAll(
             yield* encodeStringJson("/workspace"),
@@ -3138,7 +3206,9 @@ describe("CodexAdapterV2 post-settle continuation", () => {
     Effect.scoped(
       Effect.gen(function* () {
         const fs = yield* FileSystem.FileSystem;
-        const cwd = yield* fs.makeTempDirectoryScoped({ prefix: "t3-bg-stale-workspace-" });
+        const cwd = yield* fs.realPath(
+          yield* fs.makeTempDirectoryScoped({ prefix: "t3-bg-stale-workspace-" }),
+        );
         const staleTranscript = makeCodexReplayTranscript({
           scenario: "codex-bg-stop-untracked",
           entries: [

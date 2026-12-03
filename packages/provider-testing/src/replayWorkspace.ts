@@ -47,9 +47,10 @@ const makeCheckpointWorkspaceEffect = Effect.fn("makeCheckpointWorkspace")(funct
 ) {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
-  const cwd = yield* fs.makeTempDirectory({
-    prefix: `t3-orchestrator-v2-${fixtureName}-`,
-  });
+  // Codex is handed the physical cwd, and macOS temp directories are linked.
+  const cwd = yield* fs.realPath(
+    yield* fs.makeTempDirectory({ prefix: `t3-orchestrator-v2-${fixtureName}-` }),
+  );
   yield* runGit(cwd, ["init"]);
   yield* runGit(cwd, ["config", "user.name", "T3 Code Test"]);
   yield* runGit(cwd, ["config", "user.email", "t3code-test@example.com"]);
